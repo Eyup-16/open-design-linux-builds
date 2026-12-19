@@ -1,0 +1,117 @@
+name: Build OpenDesign Linux AppImage
+
+on:
+  schedule:
+    - cron: "0 6 * * *" # daily at 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional upstream tag (e.g. open-design-v0.27.4). Leave blank for latest."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check latest upstream release tag
+        id: check
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            LATEST_TAG="${{ inputs.tag }}"
+          else
+            LATEST_TAG="$(git ls-remote --tags --refs https://github.com/nexu-io/open-design.git 'open-design-v*' \
+              | awk '{print $2}' | sed 's|refs/tags/||' | sort -V | tail -n 1)"
+          fi
+          if [[ -z "$LATEST_TAG" ]]; then
+            echo "No open-design-v* tag found" >&2
+            exit 1
+          fi
+          echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" != "workflow_dispatch" ]] && gh release view "$LATEST_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $LATEST_TAG already exists."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Shallow clone OpenDesign
+        if: steps.check.outputs.build == 'true'
+        run: |
+          git clone --depth 1 --branch "${{ steps.check.outputs.tag }}" \
+            https://github.com/nexu-io/open-design.git src
+
+      - name: Setup pnpm
+        if: steps.check.outputs.build == 'true'
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10.33.2
+
+      - name: Setup Node.js 24
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Apply next.config.ts guard patch (same fix as local updater)
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        run: |
+          if grep -q "existsSync(resolve(WEB_ROOT, 'src/components/touchpoint-component.ts'))" apps/web/next.config.ts; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "apps/web/next.config.ts";
+              const src = fs.readFileSync(p, "utf8");
+              const next = src.replace(
+                "existsSync(resolve(WEB_ROOT, '\''src/components/touchpoint-component.ts'\''))",
+                "CMS_HOST_RELEASE_INPUTS.every((file) => existsSync(resolve(WORKSPACE_ROOT, file)))"
+              );
+              if (next !== src) fs.writeFileSync(p, next);
+            '
+          fi
+
+      - name: Install dependencies
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      - name: Build portable Linux AppImage
+        if: steps.check.outputs.build == 'true'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          pnpm exec tools-pack linux build \
+            --dir "$RUNNER_TEMP/tools-pack" \
+            --namespace default \
+            --portable \
+            --to appimage
+
+          APPIMAGE="$(find "$RUNNER_TEMP/tools-pack/out" -name '*.AppImage' | head -n 1)"
+          if [[ -z "$APPIMAGE" ]]; then
+            echo "Built AppImage not found" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release"
+          cp "$APPIMAGE" "$RUNNER_TEMP/release/Open-Design-linux-x86_64.AppImage"
+          (cd "$RUNNER_TEMP/release" && sha256sum Open-Design-linux-x86_64.AppImage > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.check.outputs.tag }}"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/release/Open-Design-linux-x86_64.AppImage" \
+            "$RUNNER_TEMP/release/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "OpenDesign ${TAG#open-design-}" \
+            --notes "Automated portable Linux x86_64 AppImage build from nexu-io/open-design@${TAG}."
